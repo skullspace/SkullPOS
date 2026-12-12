@@ -28,6 +28,7 @@ import {
 	Typography,
 } from "@mui/material";
 import DeleteIcon from "@mui/icons-material/Delete";
+import { QRCodeSVG } from "qrcode.react";
 import { useAppwrite } from "../../utils/api";
 import { useStripe } from "../../utils/stripe";
 import createCheckout from "../../utils/checkout";
@@ -932,13 +933,19 @@ const SelfCheckout = () => {
 					{subscription.nextChargeAt ? `, then monthly from ${formatChargeDate(subscription.nextChargeAt)}` : ", then monthly"}.
 				</Typography>
 				<Typography color="text.secondary" sx={{ maxWidth: 520 }}>
-					Stripe emails your receipt to {memberEmail}. Update your card or cancel anytime in the member portal
-					{portalUrl ? ":" : " linked at skullspace.ca."}
+					{isTestEnvironment ? "" : `Stripe emails your receipt to ${memberEmail}. `}Update your card or cancel anytime in
+					the member portal{portalUrl ? " -- scan to open it on your phone:" : " linked at skullspace.ca."}
 				</Typography>
 				{portalUrl && (
-					<Typography variant="body2" sx={{ fontFamily: "monospace", wordBreak: "break-all", maxWidth: 520 }}>
-						{portalUrl}
-					</Typography>
+					<>
+						{/* White quiet zone around the code so phones read it on the dark theme too. */}
+						<Box sx={{ bgcolor: "#fff", p: 2, borderRadius: 2, lineHeight: 0 }}>
+							<QRCodeSVG value={portalUrl} size={200} level="M" aria-label="Member portal QR code" />
+						</Box>
+						<Typography variant="body2" sx={{ fontFamily: "monospace", wordBreak: "break-all", maxWidth: 520 }}>
+							{portalUrl}
+						</Typography>
+					</>
 				)}
 				<Button variant="contained" size="large" sx={{ mt: 3 }} onClick={startNewOrder}>
 					Done

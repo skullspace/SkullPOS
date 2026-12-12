@@ -202,6 +202,8 @@ describe("self-checkout card payment", () => {
 		expect(chargeCard).not.toHaveBeenCalled();
 		expect(createDocument).not.toHaveBeenCalled();
 		expect(screen.getByText("https://billing.stripe.com/p/login/test")).toBeInTheDocument();
+		// and as a QR code to scan with a phone
+		expect(screen.getByLabelText("Member portal QR code")).toBeInTheDocument();
 	});
 
 	test("a card that can't be saved says nothing was charged and offers a one-time payment", async () => {
