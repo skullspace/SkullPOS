@@ -18,6 +18,9 @@
 import { useAppwrite } from "./utils/api";
 import { clearPinMode, setPinMode } from "./utils/pin";
 import { isRemoteTerminalAccount, startTerminalHeartbeat } from "./utils/terminal";
+import { startConnectivityMonitor } from "./utils/connectivity";
+import { startOutboxFlusher } from "./utils/outboxFlusher";
+import OfflineBanner from "./components/common/OfflineBanner";
 import { useEffect, useState } from "react";
 import { BrowserRouter as Router, Navigate, Route, Routes, useNavigate } from "react-router-dom";
 
@@ -237,9 +240,14 @@ export default function App() {
 	// Reports this till/kiosk to the admin app's Terminals screen and carries out remote
 	// sign-in/out from there. Once per page load, independent of the current route.
 	useEffect(() => startTerminalHeartbeat(), []);
+	// Connectivity (offline banner, paused checkout, reader reconnect) and the payment outbox
+	// (legs a dropped connection left unsaved get re-sent until the server answers).
+	useEffect(() => startConnectivityMonitor(), []);
+	useEffect(() => startOutboxFlusher(), []);
 
 	return (
 		<Router>
+			<OfflineBanner />
 			<Routes>
 				<Route path="/" element={<Navigate to="/pos" replace />} />
 				<Route

@@ -112,6 +112,7 @@ describe("self-checkout card payment", () => {
 		await waitFor(() =>
 			expect(recordPaymentWithRetry).toHaveBeenCalledWith(
 				expect.objectContaining({ transactionId: "txn_kiosk", method: "stripe", amount: 1000, paymentIntentId: "pi_kiosk" }),
+				expect.anything(),
 			),
 		);
 		// And the customer is actually told it worked, rather than being shown the

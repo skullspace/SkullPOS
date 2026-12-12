@@ -114,13 +114,29 @@ export default function createHandleCardPayment(deps) {
 			// retry (which would re-charge it).
 			let recordError = null;
 			try {
-				const recordResult = await recordPaymentWithRetry({
-					functions,
-					transactionId,
-					method: "stripe",
-					amount: total,
-					paymentIntentId: result.id,
-				});
+				const recordResult = await recordPaymentWithRetry(
+					{
+						functions,
+						transactionId,
+						method: "stripe",
+						amount: total,
+						paymentIntentId: result.id,
+					},
+					{
+						// The card IS charged; we're only waiting to tell the server. Say so while the
+						// spinner is up, so nobody reaches for the reader again.
+						onWaiting: ({ elapsedMs }) =>
+							setStripeAlert &&
+							setStripeAlert({
+								active: true,
+								message:
+									`Card charged ${formatCAD(total)} -- connection problem, saving the payment ` +
+									`(${Math.round(elapsedMs / 1000)} s). Do NOT charge again.`,
+								type: "warning",
+								autoExpire: false,
+							}),
+					},
+				);
 				if (!recordResult.ok) {
 					recordError = new Error(recordResult.error || "Failed to record payment");
 				}
