@@ -26,6 +26,9 @@ import { getPinMode, setPinMode, clearPinMode } from "./pin";
 import { isTestEnvironment } from "./environment";
 
 export const TERMINAL_HEARTBEAT_FUNCTION_ID = "terminal-heartbeat";
+/** Realtime channel of this terminal's "report in now" signal (see startTerminalHeartbeat). */
+export const signalChannel = (terminalId) =>
+	`databases.67c9ffd9003d68236514.collections.terminal_signals.documents.${terminalId}`;
 const ENDPOINT = "https://api.cloud.shotty.tech/v1";
 const PROJECT = "68f2ac7b00002e7563a8";
 const IDENTITY_KEY_PREFIX = "skullpos_terminal_";
@@ -240,9 +243,43 @@ export function startTerminalHeartbeat() {
 	let stopped = false;
 	let timer = null;
 	let retrySec = RETRY_MIN_SEC;
+	let running = false;
+	let pokedWhileRunning = false;
+
+	const schedule = (sec) => {
+		if (stopped) return;
+		if (timer) clearTimeout(timer);
+		timer = setTimeout(tick, sec * 1000);
+	};
+
+	// Admin-Terminals touches this terminal's signal doc (read("any"), so a signed-out till can
+	// subscribe too) whenever it queues a command: report in right away instead of at the next
+	// timed report. Subscribed for every kind this browser has an identity for, since the kind can
+	// change between sign-in and sign-out. Polling keeps running underneath as the fallback.
+	const onPoke = () => {
+		if (running) pokedWhileRunning = true;
+		else schedule(0);
+	};
+	const channels = ["till", "kiosk"]
+		.map((kind) => getIdentity(kind))
+		.filter(Boolean)
+		.map((identity) => signalChannel(identity.terminalId));
+	const unsubscribers = [];
+	if (channels.length) {
+		try {
+			unsubscribers.push(client.subscribe(channels, onPoke));
+		} catch (err) {
+			console.warn(`[terminal] realtime unavailable, polling only: ${err?.message || err}`);
+		}
+	}
 
 	const tick = async () => {
 		if (stopped) return;
+		if (running) {
+			pokedWhileRunning = true;
+			return;
+		}
+		running = true;
 		let nextSec;
 		try {
 			const out = await beatOnce(deps);
@@ -263,12 +300,24 @@ export function startTerminalHeartbeat() {
 			nextSec = retrySec;
 			retrySec = Math.min(retrySec * 2, RETRY_MAX_SEC);
 		}
-		if (!stopped) timer = setTimeout(tick, nextSec * 1000);
+		running = false;
+		if (pokedWhileRunning) {
+			pokedWhileRunning = false;
+			nextSec = Math.min(nextSec, 0.2);
+		}
+		schedule(nextSec);
 	};
 
-	timer = setTimeout(tick, 2000);
+	schedule(2);
 	return () => {
 		stopped = true;
 		if (timer) clearTimeout(timer);
+		for (const unsubscribe of unsubscribers) {
+			try {
+				unsubscribe();
+			} catch (err) {
+				// already closed
+			}
+		}
 	};
 }
