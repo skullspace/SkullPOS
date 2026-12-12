@@ -996,10 +996,9 @@ const SelfCheckout = () => {
 				<Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center", mx: 2.5, mb: 1 }}>
 					<Typography variant="h5">Self-Checkout</Typography>
 					<Box sx={{ display: "flex", gap: 1 }}>
-						{/* Membership dues is uat/localhost-only for now -- hidden here
-						rather than gated deeper, since hiding the sole entry point
-						is sufficient to keep it unreachable in production. */}
-						{cart.length === 0 && isTestEnvironment && (
+						{/* Membership dues: live on production since 0.5.0 (test Stripe
+						keys on uat/localhost, live keys everywhere else). */}
+						{cart.length === 0 && (
 							<Button size="small" variant="outlined" onClick={() => setMembershipStep("info")}>
 								Pay Membership Dues
 							</Button>
