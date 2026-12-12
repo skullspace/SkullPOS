@@ -5,8 +5,15 @@ import { isTestEnvironment } from "./environment";
 import { STRIPE_MIN_CHARGE_CENTS } from "./giftcard";
 import { formatCAD } from "./format";
 import { executeWithOneRetry } from "./retryExecution";
+import { createReaderReconnector } from "./readerReconnect";
+import { isOffline, subscribeConnectivity } from "./connectivity";
 
 const test = isTestEnvironment;
+
+/** Which Stripe Terminal location this till's readers live in (test vs live). */
+function discoveryConfig() {
+	return { simulated: false, location: test ? "tml_Gp1wVQgFkLNRp0" : "tml_GO9PRw37uKAph5" };
+}
 
 export function useStripe() {
 	// call appwrite function : 68f2904a00171e8b0266
@@ -62,19 +69,7 @@ export function useStripe() {
 			autoExpire: false,
 		});
 		try {
-			let config;
-			if (test) {
-				config = {
-					simulated: false,
-					location: "tml_Gp1wVQgFkLNRp0",
-				};
-			} else {
-				config = {
-					simulated: false,
-					location: "tml_GO9PRw37uKAph5",
-				};
-			}
-			const discoverResult = await terminal.current.discoverReaders(config);
+			const discoverResult = await terminal.current.discoverReaders(discoveryConfig());
 			if (discoverResult.error) {
 				setStripeAlert({
 					active: true,
@@ -115,14 +110,57 @@ export function useStripe() {
 		}
 	}, [terminal, setStripeAlert, setTerminals]);
 
+	// The reader this till last connected to, so a reconnect goes back to the SAME one rather than
+	// whichever reader at the location answers first.
+	const lastReader = useRef(null);
+	const reconnector = useRef(null);
+
+	const reconnectOnce = useCallback(async () => {
+		if (!terminal.current) return false;
+		const discoverResult = await terminal.current.discoverReaders(discoveryConfig());
+		if (discoverResult.error) return false;
+		const online = (discoverResult.discoveredReaders || []).filter((reader) => reader.status === "online");
+		const previous = lastReader.current;
+		const target =
+			(previous && online.find((r) => r.id === previous.id || (previous.serial_number && r.serial_number === previous.serial_number))) ||
+			(!previous ? online[0] : null);
+		if (!target) return false;
+		const connectResult = await terminal.current.connectReader(target);
+		if (connectResult.error) return false;
+		lastReader.current = connectResult.reader;
+		setTerminals(online);
+		setTerminalReady(true);
+		setStripeAlert({
+			active: true,
+			message: `Card reader reconnected: ${connectResult.reader.label}`,
+			type: "success",
+		});
+		return true;
+	}, []);
+
 	const unexpectedDisconnect = useCallback(
 		(err) => {
-			console.error("Reader disconnected unexpectedly");
-			// Handle the unexpected disconnection
-			getTerminals();
+			console.error("Reader disconnected unexpectedly", err);
+			setTerminalReady(false);
+			setStripeAlert({
+				active: true,
+				message: "Card reader disconnected -- reconnecting automatically...",
+				type: "warning",
+				autoExpire: false,
+			});
+			if (!reconnector.current) {
+				reconnector.current = createReaderReconnector({
+					attempt: reconnectOnce,
+					isOffline,
+					subscribe: subscribeConnectivity,
+				});
+			}
+			reconnector.current.start();
 		},
-		[getTerminals],
+		[reconnectOnce],
 	);
+
+	useEffect(() => () => reconnector.current?.stop(), []);
 
 	const initializeTerminal = useCallback(async () => {
 		// prevent double-initialization
@@ -363,6 +401,32 @@ export function useStripe() {
 		throw new Error(`Unexpected PI status: ${finalPaymentIntent.status}`);
 	}
 
+	/**
+	 * Save the presented card for later online charges (monthly membership dues), without
+	 * charging it. `clientSecret` is a card_present SetupIntent minted by Membership-Kiosk; Stripe
+	 * turns the card into a reusable `generated_card` once the intent is confirmed here.
+	 * Resolves with the confirmed SetupIntent; throws on decline/cancel.
+	 */
+	async function saveCardForLater(clientSecret) {
+		if (!terminal.current) throw new Error("Stripe terminal not connected");
+		// "always": the member agreed on screen to keep this card on file for their dues.
+		const collected = await terminal.current.collectSetupIntentPaymentMethod(clientSecret, "always", {
+			enable_customer_cancellation: true,
+		});
+		if (collected.error) throw collected.error;
+		const confirmed = await terminal.current.confirmSetupIntent(collected.setupIntent);
+		if (confirmed.error) throw confirmed.error;
+		return confirmed.setupIntent;
+	}
+
+	function cancelSaveCard() {
+		try {
+			terminal.current?.cancelCollectSetupIntentPaymentMethod();
+		} catch (err) {
+			// nothing in flight
+		}
+	}
+
 	useEffect(() => {
 		initializeTerminal();
 		// eslint-disable-next-line react-hooks/exhaustive-deps
@@ -380,6 +444,8 @@ export function useStripe() {
 				});
 				initializeTerminal();
 			} else {
+				lastReader.current = connectResult.reader;
+				reconnector.current?.stop();
 				setStripeAlert({
 					active: true,
 					message: `Connected to reader: ${connectResult.reader.label}`,
@@ -414,6 +480,8 @@ export function useStripe() {
 		setSelectedTerminal,
 		disconnectReader,
 		chargeCard,
+		saveCardForLater,
+		cancelSaveCard,
 		terminalReady,
 		setTerminalReady,
 		terminal: terminal.current,

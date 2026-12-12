@@ -9,7 +9,18 @@
  * AppwriteFunctions/functions/Transaction-RecordPayment.
  */
 
+import { isStalledExecution } from "./retryExecution";
+import { addPending, removePending, markInFlight, clearInFlight } from "./paymentOutbox";
+import { waitForOnlineOrTimeout } from "./connectivity";
+
 const RECORD_PAYMENT_FUNCTION_ID = "6a9c728a297df71f5919";
+
+/** How long the register keeps retrying a leg in the foreground before handing it to the
+ * background outbox flusher. Long enough to ride out a router reboot or a WiFi blip; short
+ * enough that a cashier isn't stuck on a spinner. */
+export const DURABLE_WAIT_MS = 120000;
+/** Ceiling on the gap between retries (it also wakes early when connectivity returns). */
+export const MAX_RETRY_DELAY_MS = 8000;
 
 /**
  * A per-leg idempotency key, generated once by the client and re-sent unchanged on
@@ -25,8 +36,18 @@ export function newLegId() {
 	return `leg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/** Thrown when Transaction-RecordPayment was asked but plainly never ran (see retryExecution.js):
+ * nothing was decided, so it is a transport failure to retry - never a refusal. */
+export class RecordPaymentNotRunError extends Error {
+	constructor(message) {
+		super(message);
+		this.name = "RecordPaymentNotRunError";
+	}
+}
+
 /**
  * @returns {Promise<{ok: boolean, remaining?: number, status?: string, error?: string}>}
+ * @throws on a transport failure, or RecordPaymentNotRunError when the execution never ran.
  */
 export async function recordPayment({ functions, transactionId, method, amount, giftcardId, paymentIntentId, legId }) {
 	const response = await functions.createExecution({
@@ -40,6 +61,14 @@ export async function recordPayment({ functions, transactionId, method, amount, 
 			legId: legId || newLegId(),
 		}),
 	});
+	// An execution that never ran used to parse as `{}` - i.e. `ok` falsy - and be reported as the
+	// server REFUSING the leg, which for a captured card is the wrong instruction to staff. It is a
+	// transport failure: nothing ran, so asking again (same legId) is exactly right.
+	if (isStalledExecution(response)) {
+		throw new RecordPaymentNotRunError(
+			`Transaction-RecordPayment did not run (${response?.status || "no status"}, HTTP ${response?.responseStatusCode ?? "?"})`,
+		);
+	}
 	return JSON.parse(response.responseBody || "{}");
 }
 
@@ -52,9 +81,11 @@ export async function recordPayment({ functions, transactionId, method, amount, 
  * than showing a generic error (or worse, a false "success").
  */
 export class RecordPaymentUnknownError extends Error {
-	constructor(message, { method, amount, paymentIntentId, giftcardId, legId } = {}) {
+	constructor(message, { method, amount, paymentIntentId, giftcardId, legId, queued } = {}) {
 		super(message);
 		this.name = "RecordPaymentUnknownError";
+		// True when the leg is still in the payment outbox and will be re-sent automatically.
+		this.queued = !!queued;
 		this.method = method;
 		this.amount = amount;
 		this.paymentIntentId = paymentIntentId;
@@ -87,20 +118,46 @@ export class RecordPaymentUnknownError extends Error {
  * especially) so the caller can surface something a staff member can
  * actually act on.
  */
-export async function recordPaymentWithRetry(params, { attempts = 3, delayMs = 700 } = {}) {
+export async function recordPaymentWithRetry(params, options = {}) {
+	// Two modes. The register calls this with no options: DURABLE - keep trying for up to
+	// DURABLE_WAIT_MS (waking the moment the connection is back), with the leg parked in the
+	// payment outbox so a background flusher finishes the job if even that runs out. Passing an
+	// explicit `attempts` gives the old bounded behaviour with no outbox (tests, one-off callers).
+	const bounded = options.attempts != null;
+	const attempts = bounded ? options.attempts : Infinity;
+	const delayMs = options.delayMs ?? 700;
+	const maxWaitMs = options.maxWaitMs ?? (bounded ? Infinity : DURABLE_WAIT_MS);
+	const useOutbox = options.outbox ?? !bounded;
+	const now = options.now || Date.now;
+	const wait = options.wait || ((ms) => waitForOnlineOrTimeout(ms));
+
 	const legParams = { ...params, legId: params.legId || newLegId() };
+	const { functions, ...leg } = legParams;
+	if (useOutbox) {
+		addPending(leg);
+		markInFlight(leg.legId);
+	}
+
+	const started = now();
 	let lastError;
-	for (let attempt = 1; attempt <= attempts; attempt++) {
-		try {
-			return await recordPayment(legParams);
-		} catch (err) {
-			lastError = err;
-			if (attempt < attempts) {
-				await new Promise((resolve) => setTimeout(resolve, delayMs * attempt));
+	try {
+		for (let attempt = 1; attempt <= attempts; attempt++) {
+			try {
+				const result = await recordPayment(legParams);
+				// The server answered - saved or refused, either way it is no longer pending.
+				if (useOutbox) removePending(leg.legId);
+				return result;
+			} catch (err) {
+				lastError = err;
+				if (attempt >= attempts || now() - started >= maxWaitMs) break;
+				options.onWaiting?.({ attempt, elapsedMs: now() - started, error: err });
+				await wait(Math.min(delayMs * attempt, MAX_RETRY_DELAY_MS));
 			}
 		}
+	} finally {
+		if (useOutbox) clearInFlight(leg.legId);
 	}
-	throw new RecordPaymentUnknownError(lastError?.message || "Failed to reach the server", legParams);
+	throw new RecordPaymentUnknownError(lastError?.message || "Failed to reach the server", { ...legParams, queued: useOutbox });
 }
 
 /**
@@ -111,20 +168,30 @@ export async function recordPaymentWithRetry(params, { attempts = 3, delayMs = 7
  * no external side effect to worry about).
  */
 export function describeUnknownPaymentFailure(err) {
+	// The leg is still in the outbox: it saves itself as soon as the server is reachable, so the
+	// instruction is to wait, not to reconcile by hand.
+	const queuedNote = err?.queued
+		? " It is queued and will save automatically as soon as the connection is back (see the banner at the top)."
+		: "";
 	if (err?.method === "stripe") {
-		return (
-			`Card may have been charged $${((err.amount || 0) / 100).toFixed(2)} but we couldn't confirm it was ` +
-			`saved -- do NOT charge this card again. Check Stripe for payment ${err.paymentIntentId || "(unknown)"} ` +
-			`and reconcile manually if it succeeded.`
-		);
+		return err?.queued
+			? `The connection dropped after the card was charged $${((err.amount || 0) / 100).toFixed(2)}. Do NOT charge this card again.` +
+					queuedNote
+			: `Card may have been charged $${((err.amount || 0) / 100).toFixed(2)} but we couldn't confirm it was ` +
+					`saved -- do NOT charge this card again. Check Stripe for payment ${err.paymentIntentId || "(unknown)"} ` +
+					`and reconcile manually if it succeeded.`;
 	}
 	if (err?.method === "giftcard") {
 		return (
 			`Giftcard balance may have already been reduced by $${((err.amount || 0) / 100).toFixed(2)} but we ` +
-			`couldn't confirm it was saved -- check the giftcard's balance before applying it again.`
+			`couldn't confirm it was saved -- check the giftcard's balance before applying it again.` +
+			queuedNote
 		);
 	}
-	return err?.message || "Failed to record payment -- please check the transaction before retrying.";
+	if (err?.method === "cash" && err?.queued) {
+		return `The connection dropped before this cash payment was saved. Keep the cash; do not ring it again.${queuedNote}`;
+	}
+	return (err?.message || "Failed to record payment -- please check the transaction before retrying.") + queuedNote;
 }
 
 /**

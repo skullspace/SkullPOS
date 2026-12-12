@@ -1,6 +1,7 @@
 import { recordPayment, describeCleanLegFailure } from "./splitPayment";
 import { planGiftcardLeg } from "./giftcard";
 import { isTestEnvironment } from "./environment";
+import { isOffline } from "./connectivity";
 
 const test = isTestEnvironment;
 
@@ -43,6 +44,18 @@ export default function createCheckout(deps) {
 		// every sale, is the one point every payment method passes through: cash, card,
 		// giftcard and split all create their transaction from here.
 		setChangeDue && setChangeDue(0);
+
+		// Offline: refuse to START a sale, before anything is created or charged. Every step of a
+		// sale needs the server (creating the pending transaction, minting the card intent,
+		// recording the leg), so starting one now only produces a half-made sale - or, worse, a
+		// card charged on the reader that can't be recorded. The banner says why; nothing here
+		// touches a sale already in progress. (isOffline only flips after the browser says so or
+		// two failed probes in a row, so a slow request never blocks a working till.)
+		if (isOffline()) {
+			setCheckoutError &&
+				setCheckoutError("This till is offline, so new sales are paused. It will reconnect automatically -- try again in a moment.");
+			return;
+		}
 
 		setTransactionInProgress && setTransactionInProgress(true);
 

@@ -43,6 +43,35 @@ const appwriteConfig = {
 
 let chargeCard;
 let createDocument;
+let createExecution;
+let saveCardForLater;
+
+/** Bodies of every Membership-Kiosk call, in order. */
+function membershipCalls() {
+	return createExecution.mock.calls
+		.filter(([arg]) => arg.functionId === "membership-kiosk")
+		.map(([arg]) => JSON.parse(arg.body));
+}
+
+function membershipReply(body) {
+	switch (body.action) {
+		case "plans":
+			return {
+				tiers: [
+					{ tier: "regular", label: "Regular", amount: 4000, currency: "cad" },
+					{ tier: "student", label: "Student", amount: 2000, currency: "cad" },
+				],
+				oneTimeMonths: [1, 3, 6, 12],
+				portalUrl: "https://billing.stripe.com/p/login/test",
+			};
+		case "start":
+			return { setupIntentId: "seti_1", clientSecret: "seti_secret" };
+		case "finish":
+			return { subscriptionId: "sub_1", status: "active", tier: "Regular", amount: 4000, nextChargeAt: "2027-01-12T18:00:00.000Z" };
+		default:
+			return { ok: true };
+	}
+}
 
 /**
  * Stands in for stripe.js's chargeCard, including the part that matters: getChargeID throws
@@ -62,6 +91,10 @@ function setup() {
 	chargeCard = makeChargeCard();
 	createDocument = jest.fn().mockResolvedValue({ $id: "txn_kiosk" });
 	recordPaymentWithRetry.mockResolvedValue({ ok: true, remaining: 0 });
+	createExecution = jest.fn(async ({ functionId, body }) =>
+		functionId === "membership-kiosk" ? { responseBody: JSON.stringify(membershipReply(JSON.parse(body))) } : { responseBody: "{}" },
+	);
+	saveCardForLater = jest.fn().mockResolvedValue({ id: "seti_1", status: "succeeded" });
 
 	useAppwrite.mockReturnValue({
 		databases: { createDocument },
@@ -71,7 +104,7 @@ function setup() {
 		refreshCategories: jest.fn(),
 		refreshItems: jest.fn(),
 		uniqueId: () => "unique",
-		functions: { createExecution: jest.fn() },
+		functions: { createExecution },
 		logout: jest.fn(),
 		pinMode: { label: "Kiosk" },
 	});
@@ -81,6 +114,8 @@ function setup() {
 		selectedTerminal: { id: "tmr_1" },
 		setSelectedTerminal: jest.fn(),
 		chargeCard,
+		saveCardForLater,
+		cancelSaveCard: jest.fn(),
 		terminalReady: true,
 		terminal: {
 			setReaderDisplay: jest.fn().mockResolvedValue({}),
@@ -112,6 +147,7 @@ describe("self-checkout card payment", () => {
 		await waitFor(() =>
 			expect(recordPaymentWithRetry).toHaveBeenCalledWith(
 				expect.objectContaining({ transactionId: "txn_kiosk", method: "stripe", amount: 1000, paymentIntentId: "pi_kiosk" }),
+				expect.anything(),
 			),
 		);
 		// And the customer is actually told it worked, rather than being shown the
@@ -119,17 +155,68 @@ describe("self-checkout card payment", () => {
 		expect(await screen.findByText("Thank you!")).toBeInTheDocument();
 	});
 
-	test("membership dues pay through the same adapter and carry the transaction id too", async () => {
-		render(<SelfCheckout />);
-
+	async function enterMember() {
 		await userEvent.click(screen.getByRole("button", { name: /Pay Membership Dues/ }));
 		await userEvent.type(screen.getByLabelText(/Name/), "Ada");
 		await userEvent.type(screen.getByLabelText(/Email/), "ada@example.com");
 		await userEvent.click(screen.getByRole("button", { name: /Continue/ }));
-		await userEvent.click(screen.getByRole("button", { name: /^Pay \$40\.00$/ }));
+		// prices from Stripe have loaded once Continue is enabled
+		await waitFor(() => expect(screen.getByRole("button", { name: /^Continue$/ })).toBeEnabled());
+	}
 
-		await waitFor(() => expect(chargeCard).toHaveBeenCalledWith(4000, false, "txn_kiosk"));
-		expect(await screen.findByText(/Your membership dues have been paid/)).toBeInTheDocument();
+	test("one-time membership dues pay through the same adapter, priced from Stripe, with the transaction id", async () => {
+		render(<SelfCheckout />);
+		await enterMember();
+
+		await userEvent.click(screen.getByRole("button", { name: /Student/ }));
+		await userEvent.click(screen.getByRole("button", { name: /One-time/ }));
+		await userEvent.click(screen.getByRole("button", { name: /^3 months$/ }));
+		await userEvent.click(screen.getByRole("button", { name: /^Continue$/ }));
+		await userEvent.click(screen.getByRole("button", { name: /^Pay \$60\.00$/ }));
+
+		await waitFor(() => expect(chargeCard).toHaveBeenCalledWith(6000, false, "txn_kiosk"));
+		expect(createDocument).toHaveBeenCalledWith(
+			"bar",
+			"transactions",
+			"unique",
+			expect.objectContaining({ channel: "membership", total: 6000, member_email: "ada@example.com" }),
+		);
+		expect(await screen.findByText(/Your membership dues have been paid for 3 months/)).toBeInTheDocument();
+	});
+
+	test("monthly membership saves the card on the reader and starts a subscription, without a one-off charge", async () => {
+		render(<SelfCheckout />);
+		await enterMember();
+
+		// Regular + Automatic monthly are the defaults
+		await userEvent.click(screen.getByRole("button", { name: /^Continue$/ }));
+		expect(screen.getByText(/charge \$40\.00 today and on the same day each month/)).toBeInTheDocument();
+		await userEvent.click(screen.getByRole("button", { name: /Agree & save card/ }));
+
+		expect(await screen.findByText(/Welcome aboard/)).toBeInTheDocument();
+		expect(saveCardForLater).toHaveBeenCalledWith("seti_secret");
+		const actions = membershipCalls().map((b) => b.action);
+		expect(actions).toEqual(["plans", "start", "finish"]);
+		expect(membershipCalls()[1]).toMatchObject({ name: "Ada", email: "ada@example.com", tier: "regular", test: "test" }); // jsdom runs on localhost = test env
+		expect(membershipCalls()[2]).toMatchObject({ setupIntentId: "seti_1" });
+		expect(chargeCard).not.toHaveBeenCalled();
+		expect(createDocument).not.toHaveBeenCalled();
+		expect(screen.getByText("https://billing.stripe.com/p/login/test")).toBeInTheDocument();
+		// and as a QR code to scan with a phone
+		expect(screen.getByLabelText("Member portal QR code")).toBeInTheDocument();
+	});
+
+	test("a card that can't be saved says nothing was charged and offers a one-time payment", async () => {
+		saveCardForLater.mockRejectedValueOnce(new Error("Card read failed."));
+		render(<SelfCheckout />);
+		await enterMember();
+		await userEvent.click(screen.getByRole("button", { name: /^Continue$/ }));
+		await userEvent.click(screen.getByRole("button", { name: /Agree & save card/ }));
+
+		expect(await screen.findByText(/Card read failed\. Nothing was charged\./)).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: /Pay one time instead/ })).toBeInTheDocument();
+		await waitFor(() => expect(membershipCalls().map((b) => b.action)).toContain("cancel"));
+		expect(membershipCalls().map((b) => b.action)).not.toContain("finish");
 	});
 
 	test("a real charge failure still surfaces as a decline rather than a silent stall", async () => {

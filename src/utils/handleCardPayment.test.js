@@ -107,7 +107,7 @@ describe("handleCardPayment", () => {
 			method: "stripe",
 			amount: 750,
 			paymentIntentId: "pi_tip",
-		});
+		}, expect.objectContaining({ onWaiting: expect.any(Function) }));
 		expect(deps.setStripeAlert).toHaveBeenCalledWith(
 			expect.objectContaining({ message: "Payment Successful: $8.50 Total: $7.50 + Tip: $1.00" }),
 		);

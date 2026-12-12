@@ -180,6 +180,34 @@ Transactions view to be reconciled.
 
 ---
 
+## When the internet drops
+
+The till rides out short outages instead of failing on the first dropped request.
+
+- **Offline banner.** `utils/connectivity.js` decides whether the till can reach the server: offline at
+  once on the browser's `offline` event, otherwise after **two** failed probes in a row (a `no-cors`
+  fetch of the health endpoint every 15 s, so a CORS hiccup can never fake an outage). A red banner
+  pinned above every screen (`components/common/OfflineBanner.js`) says so.
+- **No new sales while offline.** `checkout.js` refuses to *start* a sale - before creating the
+  pending transaction or touching the reader - and says why. A sale already in progress is never
+  interrupted.
+- **Payments save themselves.** `recordPaymentWithRetry` (no options = durable mode) keeps retrying a
+  leg for up to **2 minutes** with the **same `legId`**, waking the moment the connection is back. The leg
+  is written to a localStorage outbox (`utils/paymentOutbox.js`) before the first attempt; if the
+  2 minutes run out (or the page reloads) `utils/outboxFlusher.js` keeps re-sending it on load, when
+  connectivity returns and every 20 s, until the server answers. An amber banner lists every leg still
+  waiting so nobody charges the card again. Safe only because Transaction-RecordPayment dedupes on
+  `legId` - the same DEPLOY COUPLING as before.
+- **Refused after the outage.** A queued leg the server refuses is never retried: it moves to a red
+  "needs attention" banner (with the transaction and Stripe ids) until someone dismisses it.
+- **"Never ran" is not "refused".** An execution that never ran (empty body, `failed`/0/5xx) now throws
+  `RecordPaymentNotRunError` and is retried; it used to read as `{}` - the server refusing the leg.
+- **The reader reconnects.** After `onUnexpectedReaderDisconnect` the till re-discovers and reconnects
+  to the **same** reader with backoff (2 s -> 30 s), skips attempts while offline, and tries again the
+  moment the connection returns (`utils/readerReconnect.js`).
+
+Not covered: taking a sale while offline. Cash could in principle be queued too, but every sale
+starts with a server-side transaction, so offline sales are paused rather than half-made.
 ## Alcohol and bar hours
 
 Alcohol shows on the register grid only when **all** of these hold:
