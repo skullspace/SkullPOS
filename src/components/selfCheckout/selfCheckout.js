@@ -32,6 +32,7 @@ import { useAppwrite } from "../../utils/api";
 import { useStripe } from "../../utils/stripe";
 import createCheckout from "../../utils/checkout";
 import createHandleCardPayment from "../../utils/handleCardPayment";
+import { setTerminalBusy } from "../../utils/terminal";
 import createProcessBarcode from "../../utils/barcode";
 import { addItemToCart as addItemToCartUtil, removeItemFromCart as removeItemFromCartUtil } from "../../utils/cartUtils";
 import { verifyPin } from "../../utils/pin";
@@ -73,6 +74,12 @@ const SelfCheckout = () => {
 
 	const [cart, setCart] = useState([]);
 	const [checkoutSuccess, setCheckoutSuccess] = useState(false);
+
+	// A customer mid-checkout keeps a remote sign-in/out from the admin app waiting (utils/terminal.js).
+	useEffect(() => {
+		setTerminalBusy(cart.length > 0 || !!transactionInProgress);
+	}, [cart.length, transactionInProgress]);
+	useEffect(() => () => setTerminalBusy(false), []);
 	const [checkoutError, setCheckoutError] = useState("");
 	const [cardChargeUnconfirmed, setCardChargeUnconfirmed] = useState(false);
 	const [staffPin, setStaffPin] = useState("");

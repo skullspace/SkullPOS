@@ -35,6 +35,7 @@ import { setTransactionStatus } from "../../utils/transactionStatus";
 import { setItemEnabled } from "../../utils/itemVisibility";
 import { parseDollarsToCents } from "../../utils/cashTender";
 import { computeTotal } from "../../utils/cartTotal";
+import { setTerminalBusy } from "../../utils/terminal";
 import { isWithinBarHours } from "../../utils/barHours";
 
 // How often the active event is re-fetched. The realtime subscription on the Events collection
@@ -219,6 +220,14 @@ const POS = () => {
 	// pending transaction already exists, and SplitPaymentPanel drives the
 	// rest via recordPayment, one leg at a time.
 	const [activeSplit, setActiveSplit] = useState(null);
+
+	// Tells the Terminals heartbeat (utils/terminal.js) a sale is under way, so a remote sign-in
+	// or sign-out from the admin app waits instead of ending the session mid-payment. Anything in
+	// the cart counts: it is only emptied once a sale finishes or is abandoned.
+	useEffect(() => {
+		setTerminalBusy(cart.length > 0 || !!activeSplit || cardChargeUnconfirmed || cashModalOpen || !!transactionInProgress);
+	}, [cart.length, activeSplit, cardChargeUnconfirmed, cashModalOpen, transactionInProgress]);
+	useEffect(() => () => setTerminalBusy(false), []);
 
 	const handleSplitComplete = useCallback(() => {
 		setActiveSplit(null);

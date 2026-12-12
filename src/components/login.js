@@ -23,7 +23,9 @@ const Login = () => {
 			? "Google sign-in failed -- please try again."
 			: searchParams.get("error") === "domain"
 				? "That Google account isn't a Skullspace account."
-				: "";
+				: searchParams.get("error") === "remote_signout"
+					? "This till was signed out from the admin app."
+					: "";
 
 	const secondaryActions = [
 		{

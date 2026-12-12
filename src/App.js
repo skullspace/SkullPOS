@@ -17,6 +17,7 @@
 
 import { useAppwrite } from "./utils/api";
 import { clearPinMode, setPinMode } from "./utils/pin";
+import { isRemoteTerminalAccount, startTerminalHeartbeat } from "./utils/terminal";
 import { useEffect, useState } from "react";
 import { BrowserRouter as Router, Navigate, Route, Routes, useNavigate } from "react-router-dom";
 
@@ -58,7 +59,10 @@ function RequireAuth({ children }) {
 			.then(async (acct) => {
 				if (cancelled) return;
 
-				if (acct && acct.email) {
+				// A remote sign-in from the admin app's Terminals screen runs as a per-terminal
+				// account whose placeholder @terminal.invalid address is NOT a Google login: it is
+				// a PIN-mode session and falls through to the pinMode checks below.
+				if (acct && acct.email && !isRemoteTerminalAccount(acct)) {
 					// Google SSO isn't restricted to the Workspace at the OAuth
 					// layer (Appwrite's client SDK doesn't expose Google's `hd`
 					// hosted-domain param), so any non-@skullspace.ca Google
@@ -230,6 +234,10 @@ function RedirectIfAuthed({ children }) {
 }
 
 export default function App() {
+	// Reports this till/kiosk to the admin app's Terminals screen and carries out remote
+	// sign-in/out from there. Once per page load, independent of the current route.
+	useEffect(() => startTerminalHeartbeat(), []);
+
 	return (
 		<Router>
 			<Routes>
