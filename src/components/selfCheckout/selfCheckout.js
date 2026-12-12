@@ -39,6 +39,14 @@ import { verifyPin } from "../../utils/pin";
 import { emailReceipt } from "../../utils/receipt";
 import { formatCAD } from "../../utils/format";
 import { isTestEnvironment } from "../../utils/environment";
+import {
+	FALLBACK_TIERS,
+	ONE_TIME_MONTHS,
+	callMembership,
+	describeSaveCardError,
+	formatChargeDate,
+	oneTimeCartLine,
+} from "../../utils/membership";
 import SelfCheckoutCategory from "./selfCheckoutCategory";
 import CartItem from "../pos/cartItem";
 
@@ -49,10 +57,10 @@ const IDLE_RESET_MS = 90 * 1000;
 // rather than leaving a customer stuck at a frozen screen forever.
 const PAYMENT_TIMEOUT_MS = 60 * 1000;
 const TERMINAL_STORAGE_KEY = "skullpos_kiosk_terminal_id";
-// Fixed monthly dues -- not config-driven for this pass (see Transaction-
-// RecordPayment, which automatically emails finance when a channel:
-// "membership" transaction completes).
-const MEMBERSHIP_DUES_CENTS = 4000;
+// Membership dues come from the Stripe membership prices (Regular/Student) via
+// Membership-Kiosk -- see utils/membership.js. One-time payments still go through
+// Transaction-RecordPayment (channel "membership"), which emails finance; monthly
+// subscriptions are announced by Stripe's invoice.paid webhook (stripe-notify).
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const SelfCheckout = () => {
@@ -64,6 +72,8 @@ const SelfCheckout = () => {
 		selectedTerminal,
 		setSelectedTerminal,
 		chargeCard,
+		saveCardForLater,
+		cancelSaveCard,
 		terminalReady,
 		terminal,
 		initializeTerminal,
@@ -75,10 +85,6 @@ const SelfCheckout = () => {
 	const [cart, setCart] = useState([]);
 	const [checkoutSuccess, setCheckoutSuccess] = useState(false);
 
-	// A customer mid-checkout keeps a remote sign-in/out from the admin app waiting (utils/terminal.js).
-	useEffect(() => {
-		setTerminalBusy(cart.length > 0 || !!transactionInProgress);
-	}, [cart.length, transactionInProgress]);
 	useEffect(() => () => setTerminalBusy(false), []);
 	const [checkoutError, setCheckoutError] = useState("");
 	const [cardChargeUnconfirmed, setCardChargeUnconfirmed] = useState(false);
@@ -94,11 +100,55 @@ const SelfCheckout = () => {
 	// shop checkout, sharing the transactionInProgress/checkoutSuccess/
 	// checkoutError states above (so the processing/stuck/declined screens
 	// already handle it) but with its own info-collection steps.
-	// null | "info" | "confirm"
+	// null | "info" | "plan" | "confirm"
 	const [membershipStep, setMembershipStep] = useState(null);
 	const [memberName, setMemberName] = useState("");
 	const [memberEmail, setMemberEmail] = useState("");
 	const lastPurchaseWasMembership = useRef(false);
+	// Prices from Stripe (Membership-Kiosk "plans"); the fallback only shows until they load.
+	const [membershipTiers, setMembershipTiers] = useState(FALLBACK_TIERS);
+	const [plansLoaded, setPlansLoaded] = useState(false);
+	const [plansFailed, setPlansFailed] = useState(false);
+	const [portalUrl, setPortalUrl] = useState(null);
+	const [duesTier, setDuesTier] = useState("regular");
+	// "monthly" (Stripe subscription, card saved) | "once" (pay N months now)
+	const [duesBilling, setDuesBilling] = useState("monthly");
+	const [duesMonths, setDuesMonths] = useState(1);
+	// Monthly sign-up in flight: "starting" | "card" (waiting on the reader) | "finishing"
+	const [savingCard, setSavingCard] = useState(null);
+	const [subscription, setSubscription] = useState(null);
+	const [membershipError, setMembershipError] = useState("");
+	const pendingSetupIntent = useRef(null);
+
+	const selectedTier = membershipTiers.find((t) => t.tier === duesTier) || membershipTiers[0];
+	const duesLine = oneTimeCartLine(selectedTier, duesMonths);
+	const duesTotal = duesLine.price;
+
+	useEffect(() => {
+		if (membershipStep !== "info" || plansLoaded) return;
+		let cancelled = false;
+		setPlansFailed(false);
+		callMembership(functions, "plans")
+			.then((plans) => {
+				if (cancelled) return;
+				if (Array.isArray(plans.tiers) && plans.tiers.length) setMembershipTiers(plans.tiers);
+				setPortalUrl(plans.portalUrl || null);
+				setPlansLoaded(true);
+			})
+			.catch((err) => {
+				console.warn("Membership prices unavailable:", err.message);
+				if (!cancelled) setPlansFailed(true);
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, [membershipStep, plansLoaded, functions]);
+
+	// A customer mid-checkout (or mid-membership-signup) keeps a remote sign-in/out from the admin
+	// app waiting (utils/terminal.js).
+	useEffect(() => {
+		setTerminalBusy(cart.length > 0 || !!transactionInProgress || !!savingCard || !!membershipStep);
+	}, [cart.length, transactionInProgress, savingCard, membershipStep]);
 
 	const total = useMemo(() => cart.reduce((acc, item) => acc + item.price * item.quantity, 0), [cart]);
 
@@ -111,10 +161,13 @@ const SelfCheckout = () => {
 
 		let display;
 		if (membershipStep === "confirm") {
+			const amount = duesBilling === "monthly" ? selectedTier.amount : duesTotal;
+			const description =
+				duesBilling === "monthly" ? `${selectedTier.label} membership\n\t\t(monthly, cancel anytime)` : duesLine.name;
 			display = {
 				cart: {
-					line_items: [{ description: "Membership Dues", quantity: 1, amount: MEMBERSHIP_DUES_CENTS }],
-					total: MEMBERSHIP_DUES_CENTS,
+					line_items: [{ description, quantity: 1, amount }],
+					total: amount,
 					currency: "cad",
 				},
 				type: "cart",
@@ -145,7 +198,7 @@ const SelfCheckout = () => {
 				if (res && res.error) initializeTerminal();
 			})
 			.catch(() => initializeTerminal());
-	}, [cart, total, membershipStep, terminal, terminalReady, initializeTerminal]);
+	}, [cart, total, membershipStep, duesBilling, selectedTier, duesTotal, duesLine.name, terminal, terminalReady, initializeTerminal]);
 
 	function addItemToCart(itemId) {
 		setCart((prev) => addItemToCartUtil(prev, items, itemId));
@@ -257,10 +310,11 @@ const SelfCheckout = () => {
 				},
 				setPaymentMethod: () => {},
 				formatCAD,
-				getTotal: () => MEMBERSHIP_DUES_CENTS,
-				getCart: () => [{ name: "Membership Dues", quantity: 1, price: MEMBERSHIP_DUES_CENTS }],
+				getTotal: () => duesTotal,
+				getCart: () => [duesLine],
 			}),
-		[chargeCard, terminal, functions, setTransactionInProgress],
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+		[chargeCard, terminal, functions, setTransactionInProgress, duesTotal, duesLine.name],
 	);
 
 	const membershipCheckout = useMemo(
@@ -274,8 +328,8 @@ const SelfCheckout = () => {
 				getChannel: () => "membership",
 				getMemberName: () => memberName,
 				getMemberEmail: () => memberEmail,
-				getCart: () => [{ name: "Membership Dues", quantity: 1, price: MEMBERSHIP_DUES_CENTS }],
-				getTotal: () => MEMBERSHIP_DUES_CENTS,
+				getCart: () => [duesLine],
+				getTotal: () => duesTotal,
 				getDiscount: () => 0,
 				getPaymentMethod: () => "stripe",
 				transactionIdRef: transactionId,
@@ -296,14 +350,92 @@ const SelfCheckout = () => {
 			memberEmail,
 			setTransactionInProgress,
 			membershipHandleCardPayment,
+			duesTotal,
+			duesLine,
 		],
 	);
 
+	function resetMembership() {
+		setMembershipStep(null);
+		setMemberName("");
+		setMemberEmail("");
+		setDuesTier("regular");
+		setDuesBilling("monthly");
+		setDuesMonths(1);
+		setMembershipError("");
+		setSubscription(null);
+	}
+
 	function payMembershipDues() {
+		if (duesBilling === "monthly") {
+			startMonthlyMembership();
+			return;
+		}
 		lastPurchaseWasMembership.current = true;
 		setReceiptEmail(memberEmail);
 		setReceiptStatus("idle");
 		membershipCheckout();
+	}
+
+	/**
+	 * Monthly: save the card on the reader (no charge), then Membership-Kiosk starts the Stripe
+	 * subscription, which charges the first month right away. Nothing is charged unless the last
+	 * step succeeds, so every failure here can honestly say "nothing was charged".
+	 */
+	async function startMonthlyMembership() {
+		setMembershipError("");
+		setSavingCard("starting");
+		try {
+			const started = await callMembership(functions, "start", {
+				name: memberName.trim(),
+				email: memberEmail.trim(),
+				tier: duesTier,
+			});
+			pendingSetupIntent.current = started.setupIntentId;
+			setSavingCard("card");
+			let timer;
+			const timeout = new Promise((_, reject) => {
+				timer = setTimeout(() => {
+					cancelSaveCard();
+					reject(new Error("No card was presented in time. Nothing was charged."));
+				}, PAYMENT_TIMEOUT_MS);
+			});
+			try {
+				await Promise.race([saveCardForLater(started.clientSecret), timeout]);
+			} catch (err) {
+				throw new Error(describeSaveCardError(err));
+			} finally {
+				clearTimeout(timer);
+			}
+
+			// From here the card is saved and "finish" may charge it. finish is idempotent per
+			// SetupIntent, so a lost reply is retried once rather than reported as "nothing charged".
+			setSavingCard("finishing");
+			pendingSetupIntent.current = null;
+			let result;
+			try {
+				result = await callMembership(functions, "finish", { setupIntentId: started.setupIntentId });
+			} catch (err) {
+				if (err.userError) throw err;
+				try {
+					result = await callMembership(functions, "finish", { setupIntentId: started.setupIntentId });
+				} catch (again) {
+					if (again.userError) throw again;
+					throw new Error(
+						"We couldn't confirm your membership. Please don't sign up again here -- email admin@skullspace.ca and we'll check it.",
+					);
+				}
+			}
+			if (result.portalUrl) setPortalUrl(result.portalUrl);
+			setSubscription(result);
+		} catch (err) {
+			const seti = pendingSetupIntent.current;
+			pendingSetupIntent.current = null;
+			if (seti) callMembership(functions, "cancel", { setupIntentId: seti }).catch(() => {});
+			setMembershipError(err.message || "Something went wrong. Nothing was charged.");
+		} finally {
+			setSavingCard(null);
+		}
 	}
 
 	// Barcode scanner keyboard capture -- same HID-keyboard-emulation
@@ -407,30 +539,32 @@ const SelfCheckout = () => {
 
 	useEffect(() => {
 		lastActivityRef.current = Date.now();
-	}, [cart.length, checkoutSuccess, membershipStep]);
+	}, [cart.length, checkoutSuccess, membershipStep, savingCard, subscription, membershipError]);
 
 	useEffect(() => {
 		const interval = setInterval(() => {
 			const idleMs = Date.now() - lastActivityRef.current;
 			if (idleMs < IDLE_RESET_MS) return;
 
-			if (checkoutSuccess) {
+			if (savingCard) {
+				// Waiting on the reader or the server -- never wipe the screen mid-signup.
+				return;
+			} else if (checkoutSuccess || subscription) {
 				// Customer walked away without tapping "New Order"/"Done" --
 				// return to idle for the next person.
 				startNewOrder();
-			} else if (membershipStep) {
+			} else if (membershipStep || membershipError) {
 				// Abandoned mid-membership-signup -- same idea as an abandoned
 				// cart below.
-				setMembershipStep(null);
-				setMemberName("");
-				setMemberEmail("");
+				resetMembership();
 			} else if (!transactionInProgress && !cardChargeUnconfirmed && cart.length > 0) {
 				clearCart();
 				if (checkoutError) setCheckoutError("");
 			}
 		}, 5000);
 		return () => clearInterval(interval);
-	}, [checkoutSuccess, transactionInProgress, cardChargeUnconfirmed, cart.length, checkoutError, membershipStep]);
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [checkoutSuccess, transactionInProgress, cardChargeUnconfirmed, cart.length, checkoutError, membershipStep, savingCard, subscription, membershipError]);
 
 	const cartQuantities = useMemo(() => {
 		const m = {};
@@ -480,9 +614,7 @@ const SelfCheckout = () => {
 		setReceiptEmail("");
 		setReceiptStatus("idle");
 		lastPurchaseWasMembership.current = false;
-		setMembershipStep(null);
-		setMemberName("");
-		setMemberEmail("");
+		resetMembership();
 	}
 
 	// Auto-sends the member their own receipt right after a successful
@@ -571,7 +703,9 @@ const SelfCheckout = () => {
 		return (
 			<Box sx={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "100vh", gap: 2 }}>
 				<Typography variant="h4">Thank you!</Typography>
-				<Typography color="text.secondary">Your membership dues have been paid.</Typography>
+				<Typography color="text.secondary">
+					Your membership dues have been paid{duesMonths > 1 ? ` for ${duesMonths} months` : ""}.
+				</Typography>
 				{receiptStatus === "sent" && <Typography color="success.main">A receipt has been sent to {receiptEmail}.</Typography>}
 				{receiptStatus === "sending" && <Typography color="text.secondary">Sending your receipt...</Typography>}
 				{receiptStatus === "error" && (
@@ -649,7 +783,7 @@ const SelfCheckout = () => {
 		return (
 			<Box sx={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "100vh", gap: 2, p: 4 }}>
 				<Typography variant="h5">Pay Membership Dues</Typography>
-				<Typography color="text.secondary">$40.00/month -- please enter your details.</Typography>
+				<Typography color="text.secondary">Please enter your details.</Typography>
 				<TextField
 					sx={{ width: 320 }}
 					label="Name"
@@ -663,11 +797,11 @@ const SelfCheckout = () => {
 					type="email"
 					value={memberEmail}
 					onChange={(e) => setMemberEmail(e.target.value)}
-					onKeyDown={(e) => e.key === "Enter" && canContinue && setMembershipStep("confirm")}
+					onKeyDown={(e) => e.key === "Enter" && canContinue && setMembershipStep("plan")}
 				/>
 				<Box sx={{ display: "flex", gap: 1, mt: 2 }}>
-					<Button onClick={() => setMembershipStep(null)}>Cancel</Button>
-					<Button variant="contained" disabled={!canContinue} onClick={() => setMembershipStep("confirm")}>
+					<Button onClick={resetMembership}>Cancel</Button>
+					<Button variant="contained" disabled={!canContinue} onClick={() => setMembershipStep("plan")}>
 						Continue
 					</Button>
 				</Box>
@@ -675,19 +809,174 @@ const SelfCheckout = () => {
 		);
 	}
 
-	if (membershipStep === "confirm") {
+	if (membershipStep === "plan") {
+		const choice = (selected) => ({ variant: selected ? "contained" : "outlined", size: "large", sx: { minWidth: 150, py: 1.5 } });
 		return (
-			<Box sx={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "100vh", gap: 2, p: 4, textAlign: "center" }}>
-				<Typography variant="h5">Confirm Membership Payment</Typography>
-				<Typography>{memberName}</Typography>
-				<Typography color="text.secondary">{memberEmail}</Typography>
-				<Typography variant="h4" sx={{ mt: 2 }}>
-					{formatCAD(MEMBERSHIP_DUES_CENTS)}
-				</Typography>
+			<Box sx={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", minHeight: "100vh", gap: 2.5, p: 4, textAlign: "center" }}>
+				<Typography variant="h5">Choose your membership</Typography>
+				<Box sx={{ display: "flex", gap: 2 }}>
+					{membershipTiers.map((t) => (
+						<Button key={t.tier} {...choice(duesTier === t.tier)} onClick={() => setDuesTier(t.tier)}>
+							<Box>
+								<Typography variant="h6" component="div">{t.label}</Typography>
+								<Typography variant="body2" component="div">{formatCAD(t.amount)} / month</Typography>
+							</Box>
+						</Button>
+					))}
+				</Box>
+				{duesTier === "student" && (
+					<Typography variant="body2" color="text.secondary" sx={{ maxWidth: 440 }}>
+						Student rate: full-time students at an accredited institution. Bring your student ID.
+					</Typography>
+				)}
+
+				<Typography variant="h6" sx={{ mt: 2 }}>How do you want to pay?</Typography>
+				<Box sx={{ display: "flex", gap: 2 }}>
+					<Button {...choice(duesBilling === "monthly")} onClick={() => setDuesBilling("monthly")}>
+						<Box>
+							<Typography variant="subtitle1" component="div">Automatic monthly</Typography>
+							<Typography variant="body2" component="div">Cancel anytime</Typography>
+						</Box>
+					</Button>
+					<Button {...choice(duesBilling === "once")} onClick={() => setDuesBilling("once")}>
+						<Box>
+							<Typography variant="subtitle1" component="div">One-time</Typography>
+							<Typography variant="body2" component="div">No renewal</Typography>
+						</Box>
+					</Button>
+				</Box>
+				{duesBilling === "once" && (
+					<Box sx={{ display: "flex", gap: 1, alignItems: "center", flexWrap: "wrap", justifyContent: "center" }}>
+						{ONE_TIME_MONTHS.map((m) => (
+							<Button key={m} variant={duesMonths === m ? "contained" : "outlined"} onClick={() => setDuesMonths(m)}>
+								{m} {m === 1 ? "month" : "months"}
+							</Button>
+						))}
+					</Box>
+				)}
+				{!plansLoaded &&
+					(plansFailed ? (
+						<Typography variant="body2" color="error">
+							Membership sign-up isn't available right now. Please ask a director, or try again later.
+						</Typography>
+					) : (
+						<Typography variant="caption" color="text.secondary">Checking current prices...</Typography>
+					))}
 				<Box sx={{ display: "flex", gap: 1, mt: 2 }}>
 					<Button onClick={() => setMembershipStep("info")}>Back</Button>
+					<Button variant="contained" disabled={!plansLoaded} onClick={() => setMembershipStep("confirm")}>
+						Continue
+					</Button>
+				</Box>
+			</Box>
+		);
+	}
+
+	if (savingCard) {
+		return (
+			<Box sx={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "100vh", gap: 2, p: 4, textAlign: "center" }}>
+				<CircularProgress size={48} />
+				{savingCard === "card" ? (
+					<>
+						<Typography variant="h6">Tap or insert your credit card</Typography>
+						<Typography color="text.secondary" sx={{ maxWidth: 460 }}>
+							Your card is saved for your monthly dues; the first month is charged once it's saved.
+							Debit (Interac) cards can't be used for monthly billing.
+						</Typography>
+						<Button sx={{ mt: 2 }} onClick={cancelSaveCard}>Cancel</Button>
+					</>
+				) : (
+					<Typography variant="h6">{savingCard === "finishing" ? "Setting up your membership..." : "One moment..."}</Typography>
+				)}
+			</Box>
+		);
+	}
+
+	if (membershipError) {
+		return (
+			<Box sx={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "100vh", gap: 2, p: 4, textAlign: "center" }}>
+				<Typography variant="h5">Membership not set up</Typography>
+				<Typography color="text.secondary" sx={{ maxWidth: 520 }}>{membershipError}</Typography>
+				<Box sx={{ display: "flex", gap: 1, mt: 3 }}>
+					<Button onClick={resetMembership}>Done</Button>
+					<Button
+						variant="outlined"
+						onClick={() => {
+							setMembershipError("");
+							setDuesBilling("once");
+							setMembershipStep("plan");
+						}}
+					>
+						Pay one time instead
+					</Button>
+					<Button
+						variant="contained"
+						onClick={() => {
+							setMembershipError("");
+							setMembershipStep("confirm");
+						}}
+					>
+						Try again
+					</Button>
+				</Box>
+			</Box>
+		);
+	}
+
+	if (subscription) {
+		return (
+			<Box sx={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "100vh", gap: 2, p: 4, textAlign: "center" }}>
+				<Typography variant="h4">Welcome aboard!</Typography>
+				<Typography>
+					{subscription.tier} membership: {formatCAD(subscription.amount)} charged today
+					{subscription.nextChargeAt ? `, then monthly from ${formatChargeDate(subscription.nextChargeAt)}` : ", then monthly"}.
+				</Typography>
+				<Typography color="text.secondary" sx={{ maxWidth: 520 }}>
+					Stripe emails your receipt to {memberEmail}. Update your card or cancel anytime in the member portal
+					{portalUrl ? ":" : " linked at skullspace.ca."}
+				</Typography>
+				{portalUrl && (
+					<Typography variant="body2" sx={{ fontFamily: "monospace", wordBreak: "break-all", maxWidth: 520 }}>
+						{portalUrl}
+					</Typography>
+				)}
+				<Button variant="contained" size="large" sx={{ mt: 3 }} onClick={startNewOrder}>
+					Done
+				</Button>
+			</Box>
+		);
+	}
+
+	if (membershipStep === "confirm") {
+		const monthly = duesBilling === "monthly";
+		const amount = monthly ? selectedTier.amount : duesTotal;
+		return (
+			<Box sx={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "100vh", gap: 2, p: 4, textAlign: "center" }}>
+				<Typography variant="h5">Confirm Membership</Typography>
+				<Typography>{memberName}</Typography>
+				<Typography color="text.secondary">{memberEmail}</Typography>
+				<Typography variant="h6" sx={{ mt: 1 }}>
+					{monthly ? `${selectedTier.label} membership, monthly` : duesLine.name}
+				</Typography>
+				<Typography variant="h4">
+					{formatCAD(amount)}
+					{monthly ? " / month" : ""}
+				</Typography>
+				{monthly ? (
+					<Typography variant="body2" color="text.secondary" sx={{ maxWidth: 520 }}>
+						By continuing you agree that SkullSpace will save your card and charge {formatCAD(amount)} today and on
+						the same day each month until you cancel. Cancel or change your card anytime in the member portal
+						linked at skullspace.ca; cancelling stops the next charge (no refunds for the current month).
+					</Typography>
+				) : (
+					<Typography variant="body2" color="text.secondary" sx={{ maxWidth: 520 }}>
+						A one-time payment. It won't renew.
+					</Typography>
+				)}
+				<Box sx={{ display: "flex", gap: 1, mt: 2 }}>
+					<Button onClick={() => setMembershipStep("plan")}>Back</Button>
 					<Button variant="contained" onClick={payMembershipDues}>
-						Pay {formatCAD(MEMBERSHIP_DUES_CENTS)}
+						{monthly ? `Agree & save card` : `Pay ${formatCAD(amount)}`}
 					</Button>
 				</Box>
 			</Box>

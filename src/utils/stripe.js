@@ -401,6 +401,32 @@ export function useStripe() {
 		throw new Error(`Unexpected PI status: ${finalPaymentIntent.status}`);
 	}
 
+	/**
+	 * Save the presented card for later online charges (monthly membership dues), without
+	 * charging it. `clientSecret` is a card_present SetupIntent minted by Membership-Kiosk; Stripe
+	 * turns the card into a reusable `generated_card` once the intent is confirmed here.
+	 * Resolves with the confirmed SetupIntent; throws on decline/cancel.
+	 */
+	async function saveCardForLater(clientSecret) {
+		if (!terminal.current) throw new Error("Stripe terminal not connected");
+		// "always": the member agreed on screen to keep this card on file for their dues.
+		const collected = await terminal.current.collectSetupIntentPaymentMethod(clientSecret, "always", {
+			enable_customer_cancellation: true,
+		});
+		if (collected.error) throw collected.error;
+		const confirmed = await terminal.current.confirmSetupIntent(collected.setupIntent);
+		if (confirmed.error) throw confirmed.error;
+		return confirmed.setupIntent;
+	}
+
+	function cancelSaveCard() {
+		try {
+			terminal.current?.cancelCollectSetupIntentPaymentMethod();
+		} catch (err) {
+			// nothing in flight
+		}
+	}
+
 	useEffect(() => {
 		initializeTerminal();
 		// eslint-disable-next-line react-hooks/exhaustive-deps
@@ -454,6 +480,8 @@ export function useStripe() {
 		setSelectedTerminal,
 		disconnectReader,
 		chargeCard,
+		saveCardForLater,
+		cancelSaveCard,
 		terminalReady,
 		setTerminalReady,
 		terminal: terminal.current,
