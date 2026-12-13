@@ -118,7 +118,11 @@ export async function beatOnce(deps) {
 
 	const state = await deps.getState();
 	const sessionId = state.signedIn ? await deps.getSessionId() : null;
+	// Set just before a remote-update reload; sent once from the reloaded page so the admin app
+	// sees the update land (and the new version it is now running).
+	const ack = deps.takeAck ? deps.takeAck() : null;
 	const res = await deps.execute({
+		...(ack ? { ack } : {}),
 		terminalId: identity.terminalId,
 		secret: identity.secret,
 		kind,
@@ -146,6 +150,19 @@ export async function beatOnce(deps) {
 		return { nextSec: 1, action: "signedOut" };
 	}
 
+	if (cmd.type === "update") {
+		// Reload onto the latest build, but never mid-sale: try again shortly while busy (the
+		// command waits server-side for up to two hours). A repeat of an update this page already
+		// reloaded for means the confirmation got lost - send it again rather than reload again.
+		if (deps.alreadyUpdated && deps.alreadyUpdated(cmd.id)) {
+			deps.markUpdating(cmd.id);
+			return { nextSec: 1, action: null };
+		}
+		if (deps.isBusy()) return { nextSec: 10, action: null };
+		deps.markUpdating(cmd.id);
+		return { nextSec, action: "update" };
+	}
+
 	if (cmd.type === "signin") {
 		// One-shot: the server already cleared it, so it is used now or never.
 		const started = deps.now();
@@ -161,6 +178,46 @@ export async function beatOnce(deps) {
 	}
 
 	return { nextSec, action: null };
+}
+
+const UPDATE_ACK_KEY = "skullpos_terminal_update_ack";
+const UPDATED_FOR_KEY = "skullpos_terminal_updated_for";
+
+/**
+ * Remembers a remote update across its own reload (sessionStorage: this tab only). markUpdating
+ * saves the command id twice - once as the confirmation to send from the reloaded page (takeAck
+ * reads it once), once as "already reloaded for this one" so a repeat doesn't reload again.
+ */
+export function updateAckStore(storage) {
+	const get = (key) => {
+		try {
+			return storage.getItem(key);
+		} catch (err) {
+			return null;
+		}
+	};
+	return {
+		markUpdating: (id) => {
+			try {
+				storage.setItem(UPDATE_ACK_KEY, id);
+				storage.setItem(UPDATED_FOR_KEY, id);
+			} catch (err) {
+				// no storage: the update still happens, the admin app just won't see it confirmed
+			}
+		},
+		takeAck: () => {
+			const id = get(UPDATE_ACK_KEY);
+			if (id) {
+				try {
+					storage.removeItem(UPDATE_ACK_KEY);
+				} catch (err) {
+					// ignore
+				}
+			}
+			return id;
+		},
+		alreadyUpdated: (id) => get(UPDATED_FOR_KEY) === id,
+	};
 }
 
 /** Starts reporting from this browser. Returns a stop function. Call once, at the app root. */
@@ -229,6 +286,7 @@ export function startTerminalHeartbeat() {
 		},
 		sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 		now: () => Date.now(),
+		...updateAckStore(window.sessionStorage),
 	};
 
 	let stopped = false;
@@ -275,6 +333,12 @@ export function startTerminalHeartbeat() {
 			if (out.action === "signedOut") {
 				console.warn("[audit] signed out remotely from the admin app");
 				window.location.assign("/login?error=remote_signout");
+				return;
+			}
+			if (out.action === "update") {
+				console.warn("[audit] updating to the latest build (remote update from the admin app)");
+				// A normal reload revalidates index.html, which names the new hashed bundle.
+				window.location.reload();
 				return;
 			}
 			if (out.action === "signedIn") {

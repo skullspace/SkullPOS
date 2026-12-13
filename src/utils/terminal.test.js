@@ -11,6 +11,7 @@ import {
 	isRemoteTerminalAccount,
 	setTerminalBusy,
 	isTerminalBusy,
+	updateAckStore,
 } from "./terminal";
 
 function memoryStorage() {
@@ -130,6 +131,46 @@ describe("beatOnce", () => {
 		deps.getIdentity = () => null;
 		await beatOnce(deps);
 		expect(deps.execute).not.toHaveBeenCalled();
+	});
+});
+
+describe("remote update", () => {
+	const withStore = (deps) => {
+		const m = new Map();
+		const s = { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) };
+		Object.assign(deps, updateAckStore(s));
+		return deps;
+	};
+	const update = { command: { id: "u1", type: "update" } };
+
+	test("waits while a sale is in progress", async () => {
+		const deps = withStore(makeDeps({ busy: true, response: update }));
+		expect(await beatOnce(deps)).toEqual({ nextSec: 10, action: null });
+		expect(deps.alreadyUpdated("u1")).toBe(false);
+	});
+
+	test("reloads when idle, then confirms from the reloaded page with the new version", async () => {
+		const deps = withStore(makeDeps({ response: update }));
+		expect((await beatOnce(deps)).action).toBe("update");
+		expect(deps.sent[0].ack).toBeUndefined();
+
+		// the reloaded page's first report carries the confirmation, once
+		deps.execute.mockImplementation(async (body) => {
+			deps.sent.push(body);
+			return {};
+		});
+		await beatOnce(deps);
+		expect(deps.sent[1].ack).toBe("u1");
+		await beatOnce(deps);
+		expect(deps.sent[2].ack).toBeUndefined();
+	});
+
+	test("a repeat of an update it already reloaded for is confirmed again, not reloaded again", async () => {
+		const deps = withStore(makeDeps({ response: update }));
+		deps.markUpdating("u1");
+		deps.takeAck(); // the confirmation was sent but its reply got lost
+		expect((await beatOnce(deps)).action).toBeNull();
+		expect(deps.takeAck()).toBe("u1");
 	});
 });
 
