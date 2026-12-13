@@ -7,9 +7,7 @@
  * terminal's id + secret, the build, LIVE/TEST, and - when signed in - the current Appwrite session
  * id, which the server checks against the caller's real sessions before showing anyone as signed in.
  *
- * Identity: a random id + secret per terminal KIND, kept in localStorage, so a browser that is a
- * till one night and a kiosk another shows up as two terminals instead of fighting over one.
- * Clearing site data makes it a new terminal; "Forget" the old one in the admin app.
+ * Identity: one random id + secret per browser, kept in localStorage. A bar till and a self-checkout kiosk are the same terminal in two modes (see currentKind). Clearing site data makes it a new terminal; "Forget" the old one in the admin app.
  *
  * Commands that come back:
  *   signout - like the Logout button. Waits while a sale is in progress (anything in the cart, a
@@ -32,7 +30,6 @@ export const signalChannel = (terminalId) =>
 const ENDPOINT = "https://api.cloud.shotty.tech/v1";
 const PROJECT = "68f2ac7b00002e7563a8";
 const IDENTITY_KEY_PREFIX = "skullpos_terminal_";
-const LAST_KIND_KEY = "skullpos_terminal_kind";
 
 export const DEFAULT_SIGNED_OUT_SEC = 15;
 export const DEFAULT_SIGNED_IN_SEC = 60;
@@ -88,20 +85,14 @@ export function getIdentity(kind, storage = window.localStorage) {
 }
 
 /**
- * Which kind of terminal this browser is right now: a kiosk while in self-checkout, otherwise a
- * till. Signed out on /login there's no mode, so it stays whatever it last was.
+ * The terminal kind this browser reports as: always "till". A bar till and a self-checkout kiosk
+ * are the same SkullPOS terminal in two modes, so one browser is one entry on the Terminals
+ * screen whichever screen it is on; the mode travels as `selfCheckout` in each report. (Before
+ * 0.5.1 a kiosk reported under a second "kiosk" identity, which split one device into two entries
+ * and stranded a remote sign-in queued on the one that went quiet.)
  */
-export function currentKind({ pinMode, pathname, storage = window.localStorage }) {
-	let kind = null;
-	if (pinMode?.selfCheckout || String(pathname || "").startsWith("/self-checkout")) kind = "kiosk";
-	else if (pinMode || String(pathname || "").startsWith("/pos")) kind = "till";
-	try {
-		if (kind) storage.setItem(LAST_KIND_KEY, kind);
-		else kind = storage.getItem(LAST_KIND_KEY);
-	} catch (err) {
-		// no storage: fall through to the default
-	}
-	return kind === "kiosk" ? "kiosk" : "till";
+export function currentKind() {
+	return "till";
 }
 
 /** What this screen is signed in as, from the Appwrite account and the stored PIN mode. */
@@ -181,7 +172,7 @@ export function startTerminalHeartbeat() {
 	const deps = {
 		isTest: isTestEnvironment,
 		platform: (typeof navigator !== "undefined" && navigator.userAgent ? navigator.userAgent : "SkullPOS web").slice(0, 64),
-		getKind: () => currentKind({ pinMode: getPinMode(), pathname: window.location.pathname }),
+		getKind: () => currentKind(),
 		getIdentity: (kind) => getIdentity(kind),
 		getState: async () => {
 			let acct = null;
@@ -254,16 +245,12 @@ export function startTerminalHeartbeat() {
 
 	// Admin-Terminals touches this terminal's signal doc (read("any"), so a signed-out till can
 	// subscribe too) whenever it queues a command: report in right away instead of at the next
-	// timed report. Subscribed for every kind this browser has an identity for, since the kind can
-	// change between sign-in and sign-out. Polling keeps running underneath as the fallback.
+	// timed report. Polling keeps running underneath as the fallback.
 	const onPoke = () => {
 		if (running) pokedWhileRunning = true;
 		else schedule(0);
 	};
-	const channels = ["till", "kiosk"]
-		.map((kind) => getIdentity(kind))
-		.filter(Boolean)
-		.map((identity) => signalChannel(identity.terminalId));
+	const channels = [getIdentity(currentKind())].filter(Boolean).map((identity) => signalChannel(identity.terminalId));
 	const unsubscribers = [];
 	if (channels.length) {
 		try {

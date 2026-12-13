@@ -54,21 +54,20 @@ function makeDeps({ state = {}, response = {}, busy = false, kind = "till" } = {
 }
 
 describe("identity", () => {
-	test("is created once per kind and then reused", () => {
+	test("is created once and then reused", () => {
 		const storage = memoryStorage();
 		const till = getIdentity("till", storage);
 		expect(till.terminalId).toMatch(/^[a-f0-9]{20}$/);
 		expect(till.secret).toMatch(/^[a-f0-9]{64}$/);
 		expect(getIdentity("till", storage)).toEqual(till);
-		expect(getIdentity("kiosk", storage).terminalId).not.toBe(till.terminalId);
 	});
 
-	test("kind follows the mode, and is remembered on the login page", () => {
-		const storage = memoryStorage();
-		expect(currentKind({ pinMode: { selfCheckout: true }, pathname: "/self-checkout", storage })).toBe("kiosk");
-		expect(currentKind({ pinMode: null, pathname: "/login", storage })).toBe("kiosk");
-		expect(currentKind({ pinMode: { selfCheckout: false }, pathname: "/pos", storage })).toBe("till");
-		expect(currentKind({ pinMode: null, pathname: "/login", storage: memoryStorage() })).toBe("till");
+	test("a till and a self-checkout kiosk are one terminal: the kind never changes with the mode", () => {
+		// The mode is reported as `selfCheckout` instead (see describeState).
+		expect(currentKind({ pinMode: { selfCheckout: true }, pathname: "/self-checkout" })).toBe("till");
+		expect(currentKind({ pinMode: null, pathname: "/login" })).toBe("till");
+		expect(currentKind({ pinMode: { selfCheckout: false }, pathname: "/pos" })).toBe("till");
+		expect(describeState({ $id: "term-x", email: "x@terminal.invalid" }, { label: "Kiosk", selfCheckout: true }).selfCheckout).toBe(true);
 	});
 });
 
